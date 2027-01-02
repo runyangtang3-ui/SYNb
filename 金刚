@@ -1,0 +1,657 @@
+
+--============================================================
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService  = game:GetService("UserInputService")
+local VIM               = game:GetService("VirtualInputManager")
+
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
+
+local MainGui     = PG:WaitForChild("MainGui")
+local Events      = ReplicatedStorage:WaitForChild("Events")
+local TrialEvent  = Events:WaitForChild("TrialEvent")
+local TrialAction = Events:WaitForChild("TrialAction")
+
+--======== 配置 ========
+local Config = {
+    Enabled          = true,
+    DisableAntiCheat = true,
+    AutoOsu          = true,
+    AutoTiming       = true,
+    AutoClick        = true,
+    AutoTicket       = true,       -- 默认开启
+}
+
+local State = {
+    Phase          = nil,
+    Hooked         = false,
+    TimingRun      = false,
+    ClickRun       = false,
+    ClickSent      = 0,
+    ClickNeed      = 0,
+    ClickCd        = 0.1,
+    TimingSentIdx  = {},
+    OsuSentIds     = {},
+    TicketUseBusy  = false,
+    LastTicketUse  = 0,           -- 防抖时间戳
+    TicketPending  = false,       -- 已安排下一张，避免重复安排
+}
+
+--======== 门票识别 ========
+local Ticket = {
+    Keywords = { "金刚", "试炼", "金刚试炼" },
+    Tiers    = { "T3", "T2", "T1" },   -- ★ 优先级：先用 T3，用完 T2，最后 T1
+}
+
+--======== 反作弊假信号 ========
+local fakeSignal = {
+    Connect = function() return { Disconnect = function() end, Connected = true } end,
+    Once    = function() return { Disconnect = function() end, Connected = true } end,
+    Wait    = function() while true do task.wait(1) end end,
+}
+
+local function isAntiCheatTarget(inst)
+    if not inst or typeof(inst) ~= "Instance" then return false end
+    local n = inst.Name
+    if n ~= "Button" and n ~= "Button2" and n ~= "Hotbar" then return false end
+    local p = inst.Parent
+    if p == MainGui then return true end
+    if p and p.Name == "Main" and p.Parent == MainGui then return true end
+    return false
+end
+
+if Config.DisableAntiCheat and getconnections then
+    pcall(function()
+        local Main = MainGui:FindFirstChild("Main")
+        local targets = {
+            MainGui:FindFirstChild("Button"),
+            MainGui:FindFirstChild("Button2"),
+        }
+        if Main then table.insert(targets, Main:FindFirstChild("Hotbar")) end
+        for _, t in ipairs(targets) do
+            if t then
+                local ok, sig = pcall(function()
+                    return t:GetPropertyChangedSignal("Visible")
+                end)
+                if ok and sig then
+                    local ok2, conns = pcall(getconnections, sig)
+                    if ok2 and type(conns) == "table" then
+                        for _, c in ipairs(conns) do
+                            if c.Disable then pcall(c.Disable, c) end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+end
+
+--======== Hook ========
+if hookmetamethod and getnamecallmethod then
+    local ok = pcall(function()
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+
+            if method == "GetPropertyChangedSignal" and Config.DisableAntiCheat then
+                local prop = ...
+                if prop == "Visible" then
+                    local ok2, target = pcall(isAntiCheatTarget, self)
+                    if ok2 and target then return fakeSignal end
+                end
+            end
+
+            if self == TrialAction and method == "FireServer" and Config.Enabled then
+                local args   = {...}
+                local action = args[1]
+
+                if action == "OsuMiss" and Config.AutoOsu then return end
+                if action == "Osu" and Config.AutoOsu then
+                    local id = args[2]
+                    if id and State.OsuSentIds[id] then return end
+                    if id then State.OsuSentIds[id] = true end
+                end
+                if action == "Timing" and type(args[2]) == "table" and Config.AutoTiming then
+                    if args[2].Hit == false then return end
+                    if args[2].Hit == true then
+                        local idx = args[2].Index
+                        if idx and State.TimingSentIdx[idx] then return end
+                        if idx then State.TimingSentIdx[idx] = true end
+                    end
+                end
+            end
+
+            return oldNamecall(self, ...)
+        end)
+        State.Hooked = true
+    end)
+end
+
+--======== 精确坐标点击 ========
+local function simulateClickAt(x, y)
+    local okVIM = pcall(function()
+        VIM:SendMouseButtonEvent(x, y, 0, true,  game, 0)
+        VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    end)
+    if okVIM then return "VIM" end
+
+    if mousemoveabs and mouse1click then
+        local ok = pcall(function()
+            mousemoveabs(x, y)
+            task.wait(0.02)
+            mouse1click()
+        end)
+        if ok then return "MOUSE" end
+    end
+
+    local tapFn = tap or tapon
+    if not tapFn and getgenv then
+        local env = getgenv()
+        tapFn = env.tap or env.tapon
+    end
+    if tapFn then
+        local ok = pcall(tapFn, x, y)
+        if ok then return "TAP" end
+    end
+
+    if keyclick then
+        local ok = pcall(keyclick, 0x45)
+        if ok then return "KEY" end
+    end
+    return "NONE"
+end
+
+local function safeClick()
+    local cam = workspace.CurrentCamera
+    local vp  = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    simulateClickAt(vp.X * 0.5, vp.Y * 0.3)
+end
+
+--======== 停止 ========
+local function stopAll()
+    State.TimingRun = false
+    State.ClickRun  = false
+end
+
+--======== 自动 Timing ========
+local function startTimingAuto()
+    if State.TimingRun then return end
+    State.TimingRun = true
+    task.spawn(function()
+        while State.TimingRun and State.Phase == "Timing"
+            and Config.Enabled and Config.AutoTiming do
+            safeClick()
+            task.wait(0.05)
+        end
+        State.TimingRun = false
+    end)
+end
+
+--======== 自动 Click ========
+local function startClickAuto(need, cd)
+    if State.ClickRun then return end
+    State.ClickRun  = true
+    State.ClickNeed = need
+    State.ClickCd   = cd
+    State.ClickSent = 0
+    task.spawn(function()
+        while State.ClickRun and State.Phase == "Block"
+            and Config.Enabled and Config.AutoClick
+            and State.ClickSent < State.ClickNeed do
+            safeClick()
+            State.ClickSent += 1
+            task.wait(State.ClickCd + 0.03)
+        end
+        State.ClickRun = false
+    end)
+end
+
+--======== 门票识别 & 使用 ========
+local function matchesKeyword(name)
+    for _, kw in ipairs(Ticket.Keywords) do
+        if name:find(kw, 1, true) then return true end
+    end
+    return false
+end
+
+-- 根据 Tiers 顺序返回排名：index 越小优先级越高
+-- 当前：T3=1, T2=2, T1=3
+local function ticketRank(name)
+    for i, tier in ipairs(Ticket.Tiers) do
+        if name:find(tier, 1, true) then return i end
+    end
+    return 999
+end
+
+local function scanTicketTools()
+    local out = {}
+    local backpack = LP:FindFirstChild("Backpack")
+    local char = LP.Character
+
+    for _, container in ipairs({ backpack, char }) do
+        if container then
+            for _, item in ipairs(container:GetChildren()) do
+                if item:IsA("Tool") and matchesKeyword(item.Name) then
+                    table.insert(out, item)
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return ticketRank(a.Name) < ticketRank(b.Name) end)
+    return out
+end
+
+local function scanTicketButtons()
+    local out = {}
+    for _, desc in ipairs(PG:GetDescendants()) do
+        if (desc:IsA("TextButton") or desc:IsA("ImageButton")) and matchesKeyword(desc.Name) then
+            if desc.Visible then table.insert(out, desc) end
+        end
+    end
+    table.sort(out, function(a, b) return ticketRank(a.Name) < ticketRank(b.Name) end)
+    return out
+end
+
+local function ticketCount()
+    local t = { T1 = 0, T2 = 0, T3 = 0 }
+    for _, tl in ipairs(scanTicketTools()) do
+        for _, tier in ipairs(Ticket.Tiers) do
+            if tl.Name:find(tier, 1, true) then t[tier] += 1 break end
+        end
+    end
+    for _, b in ipairs(scanTicketButtons()) do
+        for _, tier in ipairs(Ticket.Tiers) do
+            if b.Name:find(tier, 1, true) then t[tier] += 1 break end
+        end
+    end
+    return t
+end
+
+local function useTicketTool(tool)
+    local char = LP.Character
+    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return false end
+
+    if tool.Parent ~= char then
+        pcall(function() humanoid:EquipTool(tool) end)
+        task.wait(0.3)
+    end
+
+    pcall(function() tool:Activate() end)
+    task.wait(0.15)
+
+    for _, desc in ipairs(tool:GetDescendants()) do
+        if desc:IsA("ProximityPrompt") and fireproximityprompt then
+            pcall(fireproximityprompt, desc)
+            break
+        end
+    end
+    return true
+end
+
+local function useTicketButton(btn)
+    if firesignal then
+        local ok = pcall(firesignal, btn.MouseButton1Click)
+        if ok then return true end
+    end
+    if btn.AbsolutePosition and btn.AbsoluteSize then
+        local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
+        local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
+        simulateClickAt(cx, cy)
+        return true
+    end
+    return false
+end
+
+-- 使用下一张门票（按 T3→T2→T1 优先级）
+local function useNextTicket()
+    if State.TicketUseBusy then return false end
+    if LP:GetAttribute("InTrial") == true then return false end
+    if os.clock() - State.LastTicketUse < 5 then return false end   -- ★ 5 秒防抖
+
+    State.TicketUseBusy = true
+    State.LastTicketUse = os.clock()
+
+    local ok = pcall(function()
+        local tools = scanTicketTools()
+        if #tools > 0 then
+            return useTicketTool(tools[1])
+        end
+        local btns = scanTicketButtons()
+        if #btns > 0 then
+            return useTicketButton(btns[1])
+        end
+        return false
+    end)
+
+    task.wait(0.6)
+    State.TicketUseBusy = false
+    return ok
+end
+
+-- 试炼结束后 → 等冷却 → 自动用下一张
+local function scheduleNextTicket(reason)
+    if not Config.AutoTicket then return end
+    if State.TicketPending then return end         -- 已经安排过，避免双触发
+
+    State.TicketPending = true
+    task.spawn(function()
+        print("[TrialAuto] Schedule next ticket:", reason)
+        -- 等 InTrial 变 false（最多等 10 秒）
+        local timeout = os.clock() + 10
+        task.wait(2.5)                             -- 先等一会儿，避免刚结束服务端还在结算
+        while os.clock() < timeout do
+            if LP:GetAttribute("InTrial") ~= true then break end
+            task.wait(0.4)
+        end
+
+        if LP:GetAttribute("InTrial") == true then
+            print("[TrialAuto] Still InTrial, abort ticket")
+            State.TicketPending = false
+            return
+        end
+
+        local ok = useNextTicket()
+        print("[TrialAuto] useNextTicket =", ok)
+
+        if not ok then
+            -- 再试两次（服务端可能有短暂锁定）
+            task.wait(2)
+            ok = useNextTicket()
+            print("[TrialAuto] useNextTicket retry1 =", ok)
+            if not ok then
+                task.wait(3)
+                ok = useNextTicket()
+                print("[TrialAuto] useNextTicket retry2 =", ok)
+            end
+        end
+
+        State.TicketPending = false
+    end)
+end
+
+local function diagnoseTickets()
+    print("=== [TrialAuto] Ticket Diagnostic ===")
+    local backpack = LP:FindFirstChild("Backpack")
+    print("Backpack Tools:")
+    if backpack then
+        for _, item in ipairs(backpack:GetChildren()) do
+            if item:IsA("Tool") then
+                print(string.format("  Tool: %-40s match=%s rank=%d",
+                    item.Name, tostring(matchesKeyword(item.Name)), ticketRank(item.Name)))
+            end
+        end
+    end
+    local char = LP.Character
+    print("Character Tools:")
+    if char then
+        for _, item in ipairs(char:GetChildren()) do
+            if item:IsA("Tool") then
+                print(string.format("  Tool: %-40s match=%s rank=%d",
+                    item.Name, tostring(matchesKeyword(item.Name)), ticketRank(item.Name)))
+            end
+        end
+    end
+    print("GUI Buttons:")
+    for _, desc in ipairs(PG:GetDescendants()) do
+        if (desc:IsA("TextButton") or desc:IsA("ImageButton")) and matchesKeyword(desc.Name) then
+            print(string.format("  Button: %s  Visible=%s rank=%d",
+                desc:GetFullName(), tostring(desc.Visible), ticketRank(desc.Name)))
+        end
+    end
+    print("Tiers priority:", table.concat(Ticket.Tiers, " > "))
+    print("======================================")
+end
+
+--======== TrialEvent ========
+TrialEvent.OnClientEvent:Connect(function(action, data)
+    if not Config.Enabled then return end
+
+    if action == "Start" then
+        State.Phase = nil
+        State.OsuSentIds    = {}
+        State.TimingSentIdx = {}
+        stopAll()
+
+    elseif action == "Phase" and type(data) == "table" then
+        State.Phase = data.Name
+        if data.Name == "Timing" then
+            if Config.AutoTiming then startTimingAuto() end
+        elseif data.Name == "Block" then
+            local need = tonumber(data.Clicks)   or 100
+            local cd   = tonumber(data.Cooldown) or 0.1
+            if Config.AutoClick then startClickAuto(need, cd) end
+        elseif data.Name == "Osu" or data.Name == "Punch" then
+            stopAll()
+        end
+
+    elseif action == "Chain" and Config.AutoOsu and type(data) == "table" then
+        for _, c in ipairs(data) do
+            if type(c) == "table" and c.Id then
+                local delay = (tonumber(c.At) or 0) + (tonumber(c.Life) or 1) * 0.45
+                task.delay(delay, function()
+                    if not Config.Enabled or not Config.AutoOsu then return end
+                    if State.OsuSentIds[c.Id] then return end
+                    TrialAction:FireServer("Osu", c.Id)
+                end)
+            end
+        end
+
+    elseif action == "Over" or action == "End" then
+        stopAll()
+        State.Phase = nil
+        scheduleNextTicket(action)
+    end
+end)
+
+--======== UI ========
+local gui = Instance.new("ScreenGui")
+gui.Name          = "TrialAutoUI"
+gui.ResetOnSpawn  = false
+gui.DisplayOrder  = 999
+gui.Parent        = PG
+
+local main = Instance.new("Frame")
+main.Size             = UDim2.fromOffset(240, 320)
+main.Position         = UDim2.new(1, -255, 0, 40)
+main.BackgroundColor3 = Color3.fromRGB(22, 22, 32)
+main.BorderSizePixel  = 0
+main.Parent           = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+
+local stroke = Instance.new("UIStroke")
+stroke.Color     = Color3.fromRGB(85, 255, 140)
+stroke.Thickness = 1.5
+stroke.Parent    = main
+
+local titleBar = Instance.new("Frame")
+titleBar.Size             = UDim2.new(1, 0, 0, 30)
+titleBar.BackgroundColor3 = Color3.fromRGB(35, 35, 50)
+titleBar.BorderSizePixel  = 0
+titleBar.Parent           = main
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
+
+local title = Instance.new("TextLabel")
+title.Size                   = UDim2.new(1, -34, 1, 0)
+title.Position               = UDim2.new(0, 10, 0, 0)
+title.BackgroundTransparency = 1
+title.Text                   = "Trial Auto (T3→T2→T1)"
+title.TextColor3             = Color3.fromRGB(85, 255, 140)
+title.Font                   = Enum.Font.GothamBold
+title.TextSize               = 13
+title.TextXAlignment         = Enum.TextXAlignment.Left
+title.Parent                 = titleBar
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size             = UDim2.fromOffset(24, 22)
+minBtn.Position         = UDim2.new(1, -28, 0, 4)
+minBtn.BackgroundColor3 = Color3.fromRGB(80, 80, 120)
+minBtn.Text             = "—"
+minBtn.TextColor3       = Color3.new(1, 1, 1)
+minBtn.Font             = Enum.Font.GothamBold
+minBtn.TextSize         = 14
+minBtn.BorderSizePixel  = 0
+minBtn.Parent           = titleBar
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 4)
+
+local content = Instance.new("Frame")
+content.Size                   = UDim2.new(1, -16, 1, -38)
+content.Position               = UDim2.new(0, 8, 0, 34)
+content.BackgroundTransparency = 1
+content.Parent                 = main
+
+local function makeToggle(y, label, key)
+    local f = Instance.new("Frame")
+    f.Size             = UDim2.new(1, 0, 0, 30)
+    f.Position         = UDim2.new(0, 0, 0, y)
+    f.BackgroundColor3 = Color3.fromRGB(35, 35, 50)
+    f.BorderSizePixel  = 0
+    f.Parent           = content
+    Instance.new("UICorner", f).CornerRadius = UDim.new(0, 4)
+
+    local l = Instance.new("TextLabel")
+    l.Size                   = UDim2.new(0.62, -8, 1, 0)
+    l.Position               = UDim2.new(0, 10, 0, 0)
+    l.BackgroundTransparency = 1
+    l.Text                   = label
+    l.TextColor3             = Color3.fromRGB(210, 210, 220)
+    l.Font                   = Enum.Font.Gotham
+    l.TextSize               = 13
+    l.TextXAlignment         = Enum.TextXAlignment.Left
+    l.Parent                 = f
+
+    local b = Instance.new("TextButton")
+    b.Size             = UDim2.new(0.38, -12, 1, -8)
+    b.Position         = UDim2.new(0.62, 4, 0, 4)
+    b.BackgroundColor3 = Config[key] and Color3.fromRGB(85, 255, 140) or Color3.fromRGB(255, 60, 60)
+    b.Text             = Config[key] and "ON" or "OFF"
+    b.TextColor3       = Color3.fromRGB(20, 20, 20)
+    b.Font             = Enum.Font.GothamBold
+    b.TextSize         = 12
+    b.BorderSizePixel  = 0
+    b.Parent           = f
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+
+    b.MouseButton1Click:Connect(function()
+        Config[key] = not Config[key]
+        b.Text             = Config[key] and "ON" or "OFF"
+        b.BackgroundColor3 = Config[key] and Color3.fromRGB(85, 255, 140) or Color3.fromRGB(255, 60, 60)
+        if key == "Enabled" and not Config.Enabled then stopAll() end
+    end)
+    return b
+end
+
+makeToggle(0,   "Master",              "Enabled")
+makeToggle(36,  "AntiCheat OFF",       "DisableAntiCheat")
+makeToggle(72,  "Osu Auto",            "AutoOsu")
+makeToggle(108, "Timing Auto (Mouse)", "AutoTiming")
+makeToggle(144, "Click Auto (Mouse)",  "AutoClick")
+makeToggle(180, "Auto Use Ticket",     "AutoTicket")
+
+-- 门票数量显示
+local ticketLabel = Instance.new("TextLabel")
+ticketLabel.Size             = UDim2.new(1, 0, 0, 26)
+ticketLabel.Position         = UDim2.new(0, 0, 0, 216)
+ticketLabel.BackgroundColor3 = Color3.fromRGB(15, 15, 25)
+ticketLabel.BorderSizePixel  = 0
+ticketLabel.Text             = "T3×0  T2×0  T1×0"
+ticketLabel.TextColor3       = Color3.fromRGB(180, 200, 220)
+ticketLabel.Font             = Enum.Font.Gotham
+ticketLabel.TextSize         = 12
+ticketLabel.Parent           = content
+Instance.new("UICorner", ticketLabel).CornerRadius = UDim.new(0, 4)
+
+-- 手动使用按钮
+local useBtn = Instance.new("TextButton")
+useBtn.Size             = UDim2.new(0.48, -4, 0, 28)
+useBtn.Position         = UDim2.new(0, 0, 0, 248)
+useBtn.BackgroundColor3 = Color3.fromRGB(85, 200, 255)
+useBtn.Text             = "Use Next (T3→T1)"
+useBtn.TextColor3       = Color3.fromRGB(20, 20, 20)
+useBtn.Font             = Enum.Font.GothamBold
+useBtn.TextSize         = 12
+useBtn.BorderSizePixel  = 0
+useBtn.Parent           = content
+Instance.new("UICorner", useBtn).CornerRadius = UDim.new(0, 4)
+useBtn.MouseButton1Click:Connect(function()
+    State.LastTicketUse = 0     -- 手动点击不受冷却限制
+    local ok = useNextTicket()
+    useBtn.Text = ok and "Used ✓" or "No Ticket"
+    task.delay(1, function() useBtn.Text = "Use Next (T3→T1)" end)
+end)
+
+-- 诊断按钮
+local diagBtn = Instance.new("TextButton")
+diagBtn.Size             = UDim2.new(0.48, -4, 0, 28)
+diagBtn.Position         = UDim2.new(0.52, 4, 0, 248)
+diagBtn.BackgroundColor3 = Color3.fromRGB(150, 150, 180)
+diagBtn.Text             = "Scan Tickets"
+diagBtn.TextColor3       = Color3.new(1, 1, 1)
+diagBtn.Font             = Enum.Font.GothamBold
+diagBtn.TextSize         = 12
+diagBtn.BorderSizePixel  = 0
+diagBtn.Parent           = content
+Instance.new("UICorner", diagBtn).CornerRadius = UDim.new(0, 4)
+diagBtn.MouseButton1Click:Connect(function()
+    diagnoseTickets()
+    diagBtn.Text = "Printed"
+    task.delay(1.2, function() diagBtn.Text = "Scan Tickets" end)
+end)
+
+-- 状态栏
+local status = Instance.new("TextLabel")
+status.Size             = UDim2.new(1, 0, 0, 22)
+status.Position         = UDim2.new(0, 0, 0, 280)
+status.BackgroundColor3 = Color3.fromRGB(15, 15, 25)
+status.BorderSizePixel  = 0
+status.Text             = State.Hooked and "Hooked OK" or "Hook FAILED"
+status.TextColor3       = State.Hooked and Color3.fromRGB(85, 255, 140) or Color3.fromRGB(255, 60, 60)
+status.Font             = Enum.Font.Gotham
+status.TextSize         = 12
+status.Parent           = content
+Instance.new("UICorner", status).CornerRadius = UDim.new(0, 4)
+
+-- 最小化（无关闭）
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+    minimized       = not minimized
+    content.Visible = not minimized
+    main.Size       = minimized and UDim2.fromOffset(240, 30) or UDim2.fromOffset(240, 320)
+end)
+
+-- 拖动
+local dragging, dragStart, startPos
+titleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging  = true
+        dragStart = input.Position
+        startPos  = main.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - dragStart
+        main.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + d.X,
+            startPos.Y.Scale, startPos.Y.Offset + d.Y
+        )
+    end
+end)
+
+-- 门票数量刷新
+task.spawn(function()
+    while gui.Parent do
+        task.wait(1)
+        local ok, cnt = pcall(ticketCount)
+        if ok and cnt then
+            ticketLabel.Text = string.format("T3×%d   T2×%d   T1×%d", cnt.T3, cnt.T2, cnt.T1)
+        end
+    end
+end)
+
+print("[TrialAuto] Loaded. Hooked =", State.Hooked, "| Tiers =", table.concat(Ticket.Tiers, " > "))
